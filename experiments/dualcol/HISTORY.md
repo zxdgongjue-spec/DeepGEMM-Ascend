@@ -73,3 +73,9 @@
 ### G6-A / B1 · 2026-12-29
 
 以 d24fc18 为基线，新增 g6_combine.py、check_g6.py，修改 dualcol.py 和 run.sh。REF 默认双 Gather，候选在路由计划构建期合成物理行号。CPU 独立计数器与两条恢复路径一致，29 组共 14848 条路由。Python 编译、bash -n、历史 audit.py 通过。设备 A/B/A 与八卡 ABBA 待测，无新增 NPU 收益结论。
+
+### G6-B1 R1 / G6-B2 · 2026-12-29
+
+950DT 设备 6、CANN 9.3.0.P253，B1 R1 用户侧离线复测通过。29 组、14848 条路由、Eager 与 Graph A/B/A 差异均为零，退出码 0。组合索引源码 SHA256 为 414062b2c617340b6594b5471995c2d131c85621d9dfcade68d762bcfefd1a62。使用真实路由、合成 BF16 分片，未计时。
+
+[B2 独立实验](b2/run_b2.sh) 使用 64 个 AIV 任务，每个任务按原 TopK 顺序读取 8 行 768 列，复用 Native vf_combine_reduce<false>，只输出 64×768 BF16。未接入默认 forward。激活冻结环境后执行 bash experiments/dualcol/b2/run_b2.sh "$SRC" 6，SRC 为带 deep-jit 子模块的 native32 源码目录。检查 29 组逐位一致和前后保护行，再对比 6 组 REF/SINGLE/NATIVE Graph 单次重放均摊耗时（μs）。SERIAL_DIFF 表示对照 CPU FP32 顺序累加的位差。设备编译和性能待验，未包含 AllToAll。
