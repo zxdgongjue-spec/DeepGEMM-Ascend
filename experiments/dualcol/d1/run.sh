@@ -37,6 +37,10 @@ if [[ -n ${D1_LOCAL_DEV:-} ]]; then
     [[ "$D1_LOCAL_DEV" =~ ^[0-7]$ ]]
     export ASCEND_RT_VISIBLE_DEVICES="$D1_LOCAL_DEV"
     cp "$here"/{split.py,local_test.py} .
+    if [[ ${D3_PERF:-0} == 1 ]]; then
+        cp "$here/local_perf.py" "$d/evidence/g4f_event.csv" .
+        sha256sum g4f_event.csv > historical.sha256
+    fi
     python3 split.py
     python3 -m py_compile local_dc.py local_test.py
 else

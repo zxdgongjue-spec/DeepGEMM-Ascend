@@ -96,6 +96,9 @@ def case(seq):
                     raise RuntimeError(('MISMATCH',seq,step,arm,j,(a!=b).sum().item()))
             print('LOCAL_EXACT',seq,step,arm)
     sync()
+    if os.getenv("D3_PERF")=="1":
+        from local_perf import measure
+        measure(seq,ds[0],p,gold)
 
 for seq in (sorted(plans) if os.getenv('D1_ALL')=='1' else [16,9,5]):
     print('CASE_BEGIN',seq)
