@@ -107,3 +107,7 @@ D1 使用 d1/run.sh，参数依次为 results、B2 运行目录、C2 运行目�
 63c804bc，950DT 卡 1，CANN 9.3.0.P253。D1 三组 27/27，D2 全部 29 组 261/261。8 份真实权重、合成输入、固定路由，REF/OPT1/OPT2 Graph A/B/A 对比 eager REF，检查 Compact、有效 GMM2 输出和完整输出。没有 HCCL 或 Native EP8 对比。
 
 D3 在 D1_LOCAL_DEV 模式增加 D3_PERF=1。先复验 A/B/A，保留最后一次 A 的完整中间数据，逻辑 rank 0 分别重放 GMM1、GMM2、PAIR、REF、OPT1、OPT2。图内不刷新跨卡输入，计时不含通信或输出换位。PAIR 含 GMM 接口内部操作。每轮每图 10 次，预热 12 轮，测量 36 轮，轮转并反向。旧 G4-F EP8 只作预算参照，差值不是实测加速。D3 设备结果待补。
+
+## G6-D3 单卡本地计算拆解
+
+[b0a0dca 的三组 Event 记录](evidence/g6_d3.csv)，物理卡 1，逻辑 Rank 0，所有 18 个分段检查通过。REF 到 OPT2 三组中位数之和下降 17.402%，配对胜出 106/108。OPT2 比 PAIR 多 15.79～16.31 µs。对照历史 G4-F，OPT2 超出 EP8 4.332～22.022 µs。历史差值跨轮且不含本轮通信，不能视作同轮速度比。使用 D1_ALL=1、D3_PERF=1 和 D1_LOCAL_DEV=1 复测 29 组，再于结果目录运行 d1/report_local.py。
