@@ -10,6 +10,9 @@ from g6_combine import compose_rows, restore
 
 if not __debug__:
     raise RuntimeError('enable assertions')
+copies=int(os.environ.get('G6_COPIES','1'))
+assert copies in (1,4,16)
+print('COPIES_PER_GRAPH',copies)
 torch.npu.set_device(0)
 assert torch.npu.mem_get_info()[0] > 4 * 1024**3, "STOP_LOW_FREE_HBM"
 torch.manual_seed(616)
@@ -55,7 +58,8 @@ def test(p):
             sync()
             g = torch.npu.NPUGraph()
             with torch.npu.graph(g,stream=stream):
-                result = fn()
+                for _ in range(copies):
+                    result = fn()
             graphs.append(g)
             outputs.append(result)
         sync()
@@ -99,7 +103,7 @@ def test(p):
                 end.record()
                 sync()
                 if r>=6:
-                    times[m].append(start.elapsed_time(end)*1000/50)
+                    times[m].append(start.elapsed_time(end)*1000/(50*copies))
         Path(f's{seq}.json').write_text(json.dumps(times))
         print('B2_US REF SINGLE NATIVE',seq,*[round(statistics.median(t),3) for t in times])
 

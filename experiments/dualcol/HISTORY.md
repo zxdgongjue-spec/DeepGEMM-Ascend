@@ -79,3 +79,7 @@
 950DT 设备 6、CANN 9.3.0.P253，B1 R1 用户侧离线复测通过。29 组、14848 条路由、Eager 与 Graph A/B/A 差异均为零，退出码 0。组合索引源码 SHA256 为 414062b2c617340b6594b5471995c2d131c85621d9dfcade68d762bcfefd1a62。使用真实路由、合成 BF16 分片，未计时。
 
 [B2 独立实验](b2/run_b2.sh) 使用 64 个 AIV 任务，每个任务按原 TopK 顺序读取 8 行 768 列，复用 Native vf_combine_reduce<false>，只输出 64×768 BF16。未接入默认 forward。激活冻结环境后执行 bash experiments/dualcol/b2/run_b2.sh "$SRC" 6，SRC 为带 deep-jit 子模块的 native32 源码目录。检查 29 组逐位一致和前后保护行，再对比 6 组 REF/SINGLE/NATIVE Graph 单次重放均摊耗时（μs）。SERIAL_DIFF 表示对照 CPU FP32 顺序累加的位差。设备编译和性能待验，未包含 AllToAll。
+
+### G6-B2 R1 / R2 · 2026-12-29
+
+72b93f2 的 Host、Import、JIT 与 29 组单卡合成 BF16 验证通过。设备脚本退出 0。外层汇总因 heredoc 错误退出 1。[六组日志摘录](evidence/g6_b2_r1.log) 用 python3 b2/report.py evidence/g6_b2_r1.log 复算。各场景 P50 等权均值 REF 20.1663、SINGLE 17.3303、NATIVE 15.0462 μs。对 REF 节省 5.1202 μs，6/6 胜。未测八卡全链。R2 提供 G6_COPIES=1/4/16，捕获同一输入的重复操作，每轮重放 50 次，按总调用数归一化，仅检查最后一次输出。每组使用独立目录。缓存复用和图调度也会影响差异，不能据此精确拆出 Kernel 时间。
