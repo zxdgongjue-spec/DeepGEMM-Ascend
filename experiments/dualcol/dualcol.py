@@ -11,6 +11,7 @@ import deep_gemm as dg
 from safetensors import safe_open
 
 from activation import swiglu,quant
+from g6_combine import compose_rows, restore
 
 H=6144
 I=2048
@@ -354,6 +355,16 @@ class DualCol:
             dtype=torch.long,
             device=device
         )
+
+        # Fixed route plan. Rebuild on every route change before capture.
+        mode = os.environ.get("DC_G6_COMBINE", "ref")
+        if mode not in ("ref", "single"):
+            raise ValueError(mode)
+        self.combine_index = None
+        if mode == "single":
+            self.combine_index = torch.tensor(
+                compose_rows(valid, inverse.tolist()), dtype=torch.long, device=device
+            )
 
         active_npu=active.to(device)
 
@@ -882,12 +893,8 @@ class DualCol:
             self.w2,self.y2
         )
 
-        expert_out=self.y2.index_select(
-            0,self.valid
-        )
-
-        restored=expert_out.index_select(
-            0,self.inverse
+        restored = restore(
+            self.y2, self.valid, self.inverse, self.combine_index
         )
 
         send=(

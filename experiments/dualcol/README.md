@@ -103,3 +103,19 @@ bash experiments/dualcol/run.sh "$DG_PACKAGE" "$MODEL"
 脚本不清理其他进程。每次生成独立目录，REF_A、OPT_A、OPT_B、REF_B 使用独立进程和 JIT 缓存。每轮检查 29 组输入，按 A/B/A 改变数值，分别校验 Native 与 DC、PAIR 与 DC 中间结果。每个样本包含 10 次 replay，去掉前 6 轮后保留 30 轮。先按轮取八卡最大值，再取中位数。comparison.csv 包含两轮收益、EP 漂移和 PAIR。比较完整链路时同时报告原始增益和基准漂移。新的复测脚本不等价于原服务器脚本逐字节副本。
 
 28 核另建工作树，执行 git apply experiments/dualcol/native28.patch 后重新编译并清空该目标的独立 JIT 缓存。补丁联动私有拓扑和两份 JIT 文件。确认 Host 与设备 SMS 一致。bench8.py 固定 Native32，不能直接用来证明 28 核 TP8 可用。28 核兼容验证和新分支的真机重编译验收应分别记录。
+
+## G6-A / B1 输出恢复实验
+
+G4-G1 的 SEQ24 / 27 八卡 Trace 中，GMM2 结束至下轮 GMM1 开始分别为 75.141 / 82.617 μs。窗口同时覆盖输出和下轮输入。两条路由的 Gather 分类总计为 11.062 / 11.094 μs，不能直接算作输出优化收益。SEQ24 Rank 0 的一个周期在 GMM2 后连续出现约 3.75 和 2.75 μs 的 Gather，随后是 Cast、Reduce、输出交换与布局恢复。B1 只替换两次 Gather。输入仍保留 AllGather、路由展开、Q/SF Scatter 和路由权重整理。
+
+每条原始路由 j 的输出来自 y2[valid[inverse[j]]]。初始化固定路由计划时组合两个索引，执行期直接读取 512×768 个 BF16。省去一个 768 KiB 临时张量及其一次写出、一次读取，实际 HBM 流量待测。TopK 顺序、FP32 归约、BF16 转换和 AllToAll 不变。动态路由变化时须重建映射，固定计划计时未含这笔成本。
+
+在已激活的 CANN 9.3 环境和仓库根目录执行。单卡检查仅需 Torch 和 torch_npu，请分配空闲健康卡。八卡入口要求已独占 8 卡，沿用上文的包和模型路径。
+
+```bash
+python3 experiments/dualcol/check_g6.py
+ASCEND_RT_VISIBLE_DEVICES=6 python3 -u experiments/dualcol/check_g6.py --npu
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash experiments/dualcol/run.sh "$DG_PACKAGE" "$MODEL" g6
+```
+
+默认 run.sh 仍比较 G4 与 G5。传入 g6 后各组都使用 G5-D2，REF_A 和 REF_B 使用双 Gather，OPT_A 和 OPT_B 使用单 Gather，详见每组 variant.log。先检查单卡合成 BF16 的有效行和求和输出逐位一致、NaN 填充区无泄漏、Graph A/B/A，再检查八卡真实权重完整输出。比较 comparison.csv 的 save_a、save_b、ep_drift 和 Wall。两个方向均胜且超过漂移和复测波动后再评估默认启用。
