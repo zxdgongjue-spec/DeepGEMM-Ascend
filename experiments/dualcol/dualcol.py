@@ -447,6 +447,64 @@ class DualCol:
             dtype=torch.uint8
         )
 
+
+        # G5-C1 FP4 compact direct-consume storage.
+        # Enabled only with the corresponding device kernel.
+
+        self.g5_direct=True
+        self.g5_kernel_ready=True
+
+        self.g5_payload_bytes=8*69632
+        self.g5_prefix_offset=self.g5_payload_bytes
+
+        self.g5_prefix_bytes=256*4
+
+        assert self.a2.is_contiguous()
+
+        assert self.a2.dtype==torch.int8
+
+        assert self.a2.numel()>=(
+            self.g5_payload_bytes+
+            self.g5_prefix_bytes
+        )
+
+        self.g5_storage=(
+            self.a2
+            .view(torch.uint8)
+            .reshape(-1)
+        )
+
+        self.g5_mid_recv=(
+            self.g5_storage[
+                :self.g5_payload_bytes
+            ]
+            .view(self.tp*T*K,self.mid_width)
+        )
+
+        self.g5_prefix=(
+            self.g5_storage[
+                self.g5_prefix_offset:
+                self.g5_prefix_offset+
+                self.g5_prefix_bytes
+            ]
+            .view(torch.int32)
+        )
+
+        assert self.g5_mid_recv.numel()==557056
+        assert self.g5_prefix.numel()==256
+
+        assert self.g5_prefix.data_ptr()==(
+            self.a2.data_ptr()+557056
+        )
+
+        self.g5_prefix.zero_()
+
+        self.g5_prefix[
+            :self.c3e_groups
+        ].copy_(
+            self.c3f_meta[:,0]
+        )
+
         self.recv=buf(
             T,self.local_h,
             dtype=torch.bfloat16
@@ -479,6 +537,13 @@ class DualCol:
         )
 
     def forward(self,packed_x,global_probs):
+
+        if self.g5_direct:
+            assert self.g5_kernel_ready
+            assert self.c3f_enabled
+            assert self.tiled
+            assert self.tp==8
+
 
         assert packed_x.shape==(
             self.local_t,
@@ -682,25 +747,40 @@ class DualCol:
 
                     assert send.shape==(T*K,self.mid_width)
 
+            if self.g5_direct:
+                assert self.g5_kernel_ready
+                assert self.c3f_enabled
+                assert self.tp==8
+                assert self.tiled
+                assert r==512
+                assert b==2
+
+            recv_mid=(
+                self.g5_mid_recv
+                if self.g5_direct
+                else self.mid_recv
+            )
+
             dist.all_gather_into_tensor(
-                self.mid_recv,
+                recv_mid,
                 send
             )
 
-            mid=self.mid_recv.view(
+            mid=recv_mid.view(
                 self.tp,-1
             )
 
             cut=b*r*64
 
-            full_q=(
-                mid[:,:cut]
-                .reshape(self.tp,b,r,64)
-                .permute(2,0,1,3)
-                .contiguous()
-                .view(r,I//2)
-                .view(torch.int8)
-            )
+            if not self.g5_direct:
+                full_q=(
+                    mid[:,:cut]
+                    .reshape(self.tp,b,r,64)
+                    .permute(2,0,1,3)
+                    .contiguous()
+                    .view(r,I//2)
+                    .view(torch.int8)
+                )
 
             full_s=(
                 mid[:,cut:]
@@ -711,7 +791,8 @@ class DualCol:
                 .view(torch.int16)
             )
 
-            assert full_q.shape==(r,I//2)
+            if not self.g5_direct:
+                assert full_q.shape==(r,I//2)
 
             assert full_s.shape==(r,I//64)
 
@@ -763,9 +844,11 @@ class DualCol:
             )
 
 
-        self.a2.index_copy_(
-            0,self.valid,full_q
-        )
+        if not self.g5_direct:
+
+            self.a2.index_copy_(
+                0,self.valid,full_q
+            )
 
         if getattr(self,"g3_byte",False):
 

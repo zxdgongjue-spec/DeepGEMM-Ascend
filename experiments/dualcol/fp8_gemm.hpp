@@ -202,7 +202,109 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
 
                 // Data load: GM → L1 (helper picks ND vs DN path from the tile's compile-time layout)
                 asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(kL1EventBase + l1_event_idx));
-                if (!reuse_a) copy_gm_to_l1(l1a[l1a_stage_idx], a.index(0, k_idx), actual_m, actual_k, kL2CtrlA);
+
+                // G5-C2 experimental TP8 Compact FP4 input.
+                // This isolated runtime requires the G5 compact ABI.
+                if constexpr (
+                    kGemmType ==
+                        GemmType::MGroupedContiguousWithPsumLayout &&
+                    is_fp4<ab_dtype_t>() &&
+                    !kWithAccumulation &&
+                    kMajorA == Major::K &&
+                    kMajorB == Major::K &&
+                    SHAPE_N == 768 &&
+                    SHAPE_K == 2048 &&
+                    BLOCK_M == 256 &&
+                    BLOCK_N == 256 &&
+                    BLOCK_K == 512 &&
+                    MAD_M == 256 &&
+                    MAD_N == 128 &&
+                    MAD_K == 256 &&
+                    std::is_same_v<cd_dtype_t, bfloat16_t>
+                ) {
+                    constexpr uint32_t G5_RANK_BYTES = 69632;
+                    constexpr uint32_t G5_TILE_BYTES = 32768;
+                    constexpr uint32_t G5_PREFIX_BYTES = 557056;
+                    constexpr uint32_t G5_ROW_BYTES = 64;
+                    constexpr uint32_t G5_L1_FRAG_BYTES = 16384;
+
+                    static_assert(sizeof(ab_dtype_t) == 1);
+                    static_assert(BLOCK_M * BLOCK_K / 2 == 65536);
+                    static_assert(BLOCK_M * G5_ROW_BYTES ==
+                                  G5_L1_FRAG_BYTES);
+
+                    const auto g5_prefix =
+                        reinterpret_cast<__gm__ int32_t*>(
+                            gm_a.addr + G5_PREFIX_BYTES
+                        );
+
+                    const uint32_t g5_group =
+                        scheduler.get_group_idx();
+
+                    const uint32_t g5_row =
+                        static_cast<uint32_t>(
+                            g5_prefix[g5_group]
+                        );
+
+                    const uint32_t g5_first_rank =
+                        k_block_idx * 2;
+
+                    auto g5_dst =
+                        l1a[l1a_stage_idx]
+                            .template ptr<int8_t>();
+
+                    auto g5_src =
+                        gm_a.template ptr<int8_t>();
+
+
+                    // D2: two batched ND2NZ transfers.
+                    // Each transfer loads two 64-byte fragments.
+
+                    constexpr uint32_t G5_BATCH_STRIDE =
+                        G5_L1_FRAG_BYTES / 32;
+
+                    static_assert(G5_BATCH_STRIDE == 512);
+
+                    for (uint32_t g5_p = 0;
+                         g5_p < 2; ++g5_p) {
+
+                        const uint32_t g5_rank =
+                            g5_first_rank + g5_p;
+
+                        const uint32_t g5_offset =
+                            g5_rank * G5_RANK_BYTES +
+                            g5_row * G5_ROW_BYTES;
+
+                        set_mte2_nz(
+                            2, 1, BLOCK_M,
+                            G5_BATCH_STRIDE
+                        );
+
+                        asc_copy_gm2l1_nd2nz(
+                            g5_dst +
+                                g5_p * 2 * G5_L1_FRAG_BYTES,
+                            g5_src + g5_offset,
+                            G5_ROW_BYTES,
+                            kL2CtrlA,
+                            actual_m,
+                            G5_ROW_BYTES,
+                            G5_TILE_BYTES,
+                            false
+                        );
+                    }
+
+                    set_mte2_nz(1, 1, BLOCK_M, 0);
+
+                } else {
+                    if (!reuse_a)
+                        copy_gm_to_l1(
+                            l1a[l1a_stage_idx],
+                            a.index(0, k_idx),
+                            actual_m, actual_k,
+                            kL2CtrlA
+                        );
+                }
+
                 if (!reuse_b) copy_gm_to_l1(l1b[l1b_stage_idx], b.index(0, k_idx), actual_n, actual_k, kL2CtrlB);
                 const bool fill_a = (kMajorA == Major::K ? kc0 : actual_k) < k64;
                 const bool fill_b = (kMajorB == Major::K ? kc0 : actual_k) < k64;
