@@ -1,0 +1,60 @@
+--- a/deep_gemm/include/deep_gemm/mega_moe_topology.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe_topology.hpp
+@@ -7,7 +7,7 @@
+ 
+ namespace deep_gemm::mega_moe::topo {
+ 
+-inline constexpr uint32_t aic = 32u;
++inline constexpr uint32_t aic = 28u;
+ 
+ inline constexpr uint32_t aiv = 2u * aic;
+ 
+--- a/csrc/jit_kernels/mega_moe.hpp
++++ b/csrc/jit_kernels/mega_moe.hpp
+@@ -43,7 +43,7 @@
+     }
+     const auto code = std::format(R"(
+ #include <deep_gemm/mega_moe.hpp>
+-static_assert(::deep_gemm::mega_moe::topo::aic == 32u,"PR28 Host Device topology mismatch");
++static_assert(::deep_gemm::mega_moe::topo::aic == 28u,"PR28 Host Device topology mismatch");
+ 
+ static void __instantiate() {{
+     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+@@ -56,10 +56,10 @@
+         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+         args.rms_weight != nullptr);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("mega_moe_pr28v1_aic32", code);
++        jit->compile_without_load("mega_moe_pr28v1_aic28", code);
+         return;
+     }
+-    const auto kernel = jit->compile("mega_moe_pr28v1_aic32", code);
++    const auto kernel = jit->compile("mega_moe_pr28v1_aic28", code);
+ 
+     const auto stream = get_current_npu_stream();
+     jit->launch(kernel, {.stream = stream, .num_blocks = ::deep_gemm::mega_moe::topo::aic},
+--- a/csrc/jit_kernels/mega_moe_w4a4.hpp
++++ b/csrc/jit_kernels/mega_moe_w4a4.hpp
+@@ -48,7 +48,7 @@
+ 
+     const auto code = std::format(R"(
+ #include <deep_gemm/mega_moe_w4a4_c6.hpp>
+-static_assert(::deep_gemm::mega_moe::topo::aic == 32u,"PR28 Host Device topology mismatch");
++static_assert(::deep_gemm::mega_moe::topo::aic == 28u,"PR28 Host Device topology mismatch");
+ 
+ static void __instantiate() {{
+     auto p = reinterpret_cast<void*>(
+@@ -71,11 +71,11 @@
+         args.rms_weight != nullptr);
+ 
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("mega_moe_w4a4_c6_pr28v1_aic32", code);
++        jit->compile_without_load("mega_moe_w4a4_c6_pr28v1_aic28", code);
+         return;
+     }
+ 
+-    const auto kernel = jit->compile("mega_moe_w4a4_c6_pr28v1_aic32", code);
++    const auto kernel = jit->compile("mega_moe_w4a4_c6_pr28v1_aic28", code);
+     const auto stream = get_current_npu_stream();
+ 
+     jit->launch(kernel, {.stream = stream, .num_blocks = ::deep_gemm::mega_moe::topo::aic},

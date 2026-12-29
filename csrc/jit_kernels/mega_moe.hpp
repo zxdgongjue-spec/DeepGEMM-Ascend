@@ -1,5 +1,7 @@
 #pragma once
 
+#include <deep_gemm/mega_moe_topology.hpp>
+
 #include <torch/types.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
@@ -41,6 +43,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     }
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
+static_assert(::deep_gemm::mega_moe::topo::aic == 32u,"PR28 Host Device topology mismatch");
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
@@ -53,13 +56,13 @@ static void __instantiate() {{
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr);
     if (runtime->get_dry_run()) {
-        jit->compile_without_load("mega_moe", code);
+        jit->compile_without_load("mega_moe_pr28v1_aic32", code);
         return;
     }
-    const auto kernel = jit->compile("mega_moe", code);
+    const auto kernel = jit->compile("mega_moe_pr28v1_aic32", code);
 
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+    jit->launch(kernel, {.stream = stream, .num_blocks = ::deep_gemm::mega_moe::topo::aic},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                 args.sym_buffer, args.rms_weight, args.rms_eps);
 }

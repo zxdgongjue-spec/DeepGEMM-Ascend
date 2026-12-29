@@ -1,5 +1,7 @@
 #pragma once
 
+#include <deep_gemm/mega_moe_topology.hpp>
+
 #include <cstdint>
 #include <type_traits>
 
@@ -96,7 +98,7 @@ struct Config {
 
     constexpr __aicore__ uint32_t get_num_ring_blocks() const {
         // Linear2 head, block-boundary rounding and one extra Linear1 wave of lookahead
-        const uint32_t num_compute_blocks = 1 + ceil_div(kNumAICores, hidden / BLOCK_N) + ceil_div(3 * kNumAICores, intermediate_hidden / (BLOCK_N / 2));
+        const uint32_t num_compute_blocks = 1 + ceil_div(::deep_gemm::mega_moe::topo::aic, hidden / BLOCK_N) + ceil_div(3 * ::deep_gemm::mega_moe::topo::aic, intermediate_hidden / (BLOCK_N / 2));
         // Keep a filling batch and a completion-pending batch beyond the compute window
         const uint32_t num_ring_blocks = aligned(num_compute_blocks + 2 * kNumCompletionMBlocks, kNumCompletionMBlocks);
         return get_num_max_m_blocks() < num_ring_blocks ? static_cast<uint32_t>(get_num_max_m_blocks()) : num_ring_blocks;
@@ -172,7 +174,15 @@ struct RetiredState {
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
-struct Workspace {
+template<bool A4> struct WorkspaceT {
+    static constexpr bool is_a4 = A4;
+    static constexpr uint32_t activation_pack = A4 ? 2u : 1u;
+
+    static constexpr __aicore__ uint32_t
+    activation_row_bytes(uint32_t hidden) {
+        return ceil_div(hidden, activation_pack);
+    }
+
 private:
     // Host and device use the same storage layout
 #ifdef __CCE__
@@ -185,11 +195,11 @@ private:
 
 public:
     struct FP8Buffer {
-        Buffer<fp8_t> data;
+        Buffer<std::conditional_t<A4,uint8_t,fp8_t>> data;
         Buffer<int16_t> sf;
 
         constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
-            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
+            data{offset, num_rows * WorkspaceT<A4>::activation_row_bytes(num_cols), kNumBufferAlignmentBytes},
             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
     };
 
@@ -214,8 +224,8 @@ public:
         Buffer<uint8_t, kL2SectorBytes> metadata_ready;
     } progress{
         .blocks = {next_offset, static_cast<uint64_t>(kNumProgressStages) * num_max_progress_blocks * kNumProgressShards},
-        .num_issued_gemms = {next_offset, kNumAICores},
-        .metadata_ready = {next_offset, kNumAICores},
+        .num_issued_gemms = {next_offset, ::deep_gemm::mega_moe::topo::aic},
+        .metadata_ready = {next_offset, ::deep_gemm::mega_moe::topo::aic},
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
@@ -266,8 +276,10 @@ public:
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
+    constexpr __aicore__ WorkspaceT(Config config, uint32_t num_max_progress_blocks = 0):
         config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()) {}
 };
 
+using Workspace = WorkspaceT<false>;
+using WorkspaceA4 = WorkspaceT<true>;
 } // namespace deep_gemm::mega_moe::layout

@@ -29,8 +29,16 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None):
-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
-        assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+        assert mma_type in ('fp8xfp4', 'fp4xfp4'), (
+            f'Unsupported MegaMoE mma_type: {mma_type}'
+        )
+        assert activation == 'swiglu', (
+            'Ascend MegaMoE currently supports only swiglu'
+        )
+        if mma_type == 'fp4xfp4':
+            assert num_shared_experts == 0, (
+                'Native W4A4 shared experts are not enabled'
+            )
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -41,9 +49,24 @@ class SymmBuffer:
         self.mma_type = mma_type
         self.activation = activation
 
-        num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
-            group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+        if mma_type == 'fp4xfp4':
+            num_bytes, slice_input_buffers = (
+                _C.get_symm_buffer_size_for_mega_moe_fp4(
+                    group.size(), num_experts,
+                    num_max_tokens_per_rank, num_topk,
+                    hidden, intermediate_hidden,
+                    mma_type, activation, num_shared_experts
+                )
+            )
+        else:
+            num_bytes, slice_input_buffers = (
+                _C.get_symm_buffer_size_for_mega_moe(
+                    group.size(), num_experts,
+                    num_max_tokens_per_rank, num_topk,
+                    hidden, intermediate_hidden,
+                    mma_type, activation, num_shared_experts
+                )
+            )
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -53,6 +76,9 @@ class SymmBuffer:
             dist.barrier(group)
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
+            assert base.mma_type == mma_type, (
+                'Cannot reuse a symmetric buffer across different MMA types'
+            )
             assert num_bytes <= base.buffer.nbytes, f'Requires {num_bytes} bytes, but the base buffer has {base.buffer.nbytes}'
             # Shared scratch must be used in order, with inputs refilled for each layout
             self.buffer = base.buffer
@@ -83,6 +109,72 @@ class SymmBuffer:
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes
+
+
+
+def _transform_weight_nz_native_fp4(
+    t: torch.Tensor,
+) -> torch.Tensor:
+    """Pack FP4 weights into K64 NZ layout.
+
+    Input logical layout:
+        [..., BLOCK_N, K / 2]
+
+    Physical byte layout:
+        [..., K / 64, BLOCK_N, 32]
+
+    Returned tensor retains its original shape.
+    """
+
+    if t.dtype != torch.int8:
+        raise TypeError(
+            "Native FP4 weight must use packed int8 storage"
+        )
+
+    if t.ndim < 2:
+        raise ValueError("Expected at least two dimensions")
+
+    if t.shape[-2] != BLOCK_N:
+        raise ValueError("Invalid weight N block")
+
+    if t.shape[-1] <= 0 or t.shape[-1] % 32 != 0:
+        raise ValueError(
+            "Native FP4 requires logical K divisible by 64"
+        )
+
+    shape = t.shape
+
+    packed_cols = 32
+
+    blocks = t.contiguous().view(torch.uint8).reshape(
+        *shape[:-2],
+        shape[-2],
+        shape[-1] // packed_cols,
+        packed_cols,
+    )
+
+    return (
+        blocks.transpose(-3, -2)
+        .contiguous()
+        .view(shape)
+        .view(torch.int8)
+    )
+
+
+def _transform_weight_sf_native_fp4(
+    sf: torch.Tensor,
+) -> torch.Tensor:
+    """Preserve original MX exponents for native FP4 MMA.
+
+    The caller provides the already reordered scale tensor.
+    """
+
+    if sf.dtype != torch.int16:
+        raise TypeError(
+            "Native FP4 scale must use packed int16 storage"
+        )
+
+    return sf.contiguous()
 
 
 def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
@@ -133,7 +225,9 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu',
+    *,
+    native_fp4: bool = False
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
@@ -152,6 +246,31 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
+
+    if native_fp4:
+        if l1_w.dtype != torch.int8 or l2_w.dtype != torch.int8:
+            raise TypeError(
+                "Native FP4 requires packed FP4 routed weights"
+            )
+
+        if l1_w.ndim != 4 or l2_w.ndim != 4:
+            raise ValueError(
+                "Native FP4 requires an expert dimension"
+            )
+
+        if l1_w.shape[0] != l2_w.shape[0]:
+            raise ValueError(
+                "Expert count mismatch"
+            )
+
+        l1_w = _transform_weight_nz_native_fp4(l1_w)
+        l2_w = _transform_weight_nz_native_fp4(l2_w)
+
+        l1_sf = _transform_weight_sf_native_fp4(l1_sf)
+        l2_sf = _transform_weight_sf_native_fp4(l2_sf)
+
+        return (l1_w, l1_sf), (l2_w, l2_sf)
+
     l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
     if l1_w.dtype == torch.int8:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
@@ -194,3 +313,78 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         fast_math,
         rms_weight, rms_eps, low_latency
     )
+
+
+def fp4_fp4_mega_moe(
+    y: torch.Tensor,
+    l1_weights: tuple[torch.Tensor, torch.Tensor],
+    l2_weights: tuple[torch.Tensor, torch.Tensor],
+    sym_buffer: SymmBuffer,
+    shared_l1_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    shared_l2_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    cumulative_local_expert_recv_stats: torch.Tensor | None = None,
+    recipe: tuple[int, int, int] = (1, 1, 32),
+    activation: str = 'swiglu',
+    activation_clamp: float | None = None,
+    fast_math: bool = True,
+    rms_weight: torch.Tensor | None = None,
+    *,
+    rms_eps: float | None = None,
+    low_latency: bool | None = None,
+) -> None:
+    """Execute native FP4 activation x FP4 weight MegaMoE.
+
+    Routed weights must already have been transformed with
+    transform_weights_for_mega_moe(..., native_fp4=True).
+
+    Native W4A4 currently does not support shared experts.
+    """
+
+    if sym_buffer.buffer is None or sym_buffer.handle is None:
+        raise RuntimeError("Native FP4 requires a live SymmBuffer")
+
+    if sym_buffer.mma_type != 'fp4xfp4':
+        raise ValueError(
+            "Native FP4 requires SymmBuffer(mma_type='fp4xfp4')"
+        )
+
+    if sym_buffer.num_shared_experts != 0:
+        raise ValueError("Native FP4 shared experts are not enabled")
+
+    if shared_l1_weights is not None or shared_l2_weights is not None:
+        raise ValueError("Native FP4 shared weights are not enabled")
+
+    if activation != 'swiglu':
+        raise ValueError("Native FP4 supports only swiglu")
+
+    if recipe != (1, 1, 32):
+        raise ValueError("Native FP4 requires recipe=(1, 1, 32)")
+
+    if not fast_math:
+        raise ValueError("Native FP4 requires fast_math=True")
+
+    _C.fp4_fp4_mega_moe(
+        y,
+        l1_weights,
+        l2_weights,
+        None,
+        None,
+        cumulative_local_expert_recv_stats,
+        sym_buffer.handle,
+        sym_buffer.handle.buffer_ptrs,
+        sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        sym_buffer.num_experts,
+        sym_buffer.num_topk,
+        sym_buffer.hidden,
+        sym_buffer.intermediate_hidden,
+        sym_buffer.num_shared_experts,
+        recipe,
+        activation,
+        activation_clamp,
+        fast_math,
+        rms_weight,
+        rms_eps,
+        low_latency,
+    )
+
