@@ -1,0 +1,105 @@
+# DualCol TP8 与 Native MegaMoE EP8
+
+**2026-12-29 · 研究分支 · 尚未达到替换 Native 的条件。** 设备侧 G4-F 实测可用计算余量仅 3.621 μs。G5-D2 在单卡局部链路平均节省 7.521 μs。两组数据来自不同实验，不能直接相加。G5 八卡 ABBA 尚无通过记录。
+
+[核心代码](dualcol.py) · [GMM1 尾处理](epilogue.hpp) · [GMM2 D2](fp8_gemm.hpp) · [D4 对照](fp8_gemm_d4.hpp) · [PR28 审查](PR28.md) · [历史数据](evidence/) · [复算入口](audit.py) · [追加记录](HISTORY.md)
+
+## 1. 哪些版本可以对比
+
+| Git 版本 | 代码范围 | 审计要点 |
+|---|---|---|
+| fd5d22d | Ascend main 分叉点 | 原始接口和通用 GEMM |
+| [965fcbe](https://github.com/zxdgongjue-spec/DeepGEMM-Ascend/commit/965fcbed5308562aaf7a6479ef9bd205a1f2845f) | Native W4A4 C6、PR28、编译目标补丁 | 默认 32 核，保留原仓库 TileLang 导出 |
+| [87c0cfd](https://github.com/zxdgongjue-spec/DeepGEMM-Ascend/commit/87c0cfdd66d51c0a8acbbc22f240848852fbcb81) | G4-F REF | GMM1 融合，GMM2 使用常规连续输入 |
+| [6834553](https://github.com/zxdgongjue-spec/DeepGEMM-Ascend/commit/6834553ab69cdee2663b0a8782636fb6c6df97f1) | G5 D2 与 D4 | [直接查看 G4 → G5 改动](https://github.com/zxdgongjue-spec/DeepGEMM-Ascend/compare/87c0cfdd66d51c0a8acbbc22f240848852fbcb81...6834553ab69cdee2663b0a8782636fb6c6df97f1) |
+
+历史工作目录没有完整 Git 历史。本分支按可核验的快照提交。部分文件从分卷源码、带行号的源码输出及差异恢复后逐字节比对。中间实验仅有日志的，见 HISTORY。新编写的复测脚本与历史测试脚本分开说明。
+
+## 2. 从全局到单个 Tile
+
+配置为 950DT、CANN 9.3.0.P253、Python 3.12.13、Torch 2.13.0+cpu、torch_npu 2.13.0.post1。服务环境快照为 vLLM 0.34.0+empty、vllm-ascend 0.34.0rc2.dev60+g366e3ea11。模型为 GLM-5.3 W4A4C8 MXFP4 20L，读取第 3 层专家权重。以下数据来自算子重放，未在 0.30rc2 + CANN 9.2.1 回归。
+
+### 全局放置
+
+EP8 每卡持有 32 个完整专家。DualCol 每卡持有 256 个专家各自的 1/8 输出列。每卡常驻权重均为 612 MiB。每个专家对应 19.125 MiB，拆分后每卡每专家 2.390625 MiB。常驻容量、逻辑请求量及实际 HBM 流量应分开看。
+
+以 SEQ9 为例，全局 101 个活跃专家，最繁忙 EP Rank 有 17 个。假设每个活跃专家读一次，EP 最重卡请求 325.125 MiB，DualCol 每卡约 241.45 MiB。全局权重总量未变，削减的是最重卡的请求量。分片增加了本地分组数，降低单组输出宽度，并引入中间集合通信。权重比值不能作为时间加速比。
+
+### Token 与路由
+
+64 个有效位置，每卡 8 个，每位置选 8 个专家，产生 512 条路由。SEQ 是采样编号。序列长度、请求 Batch、有效位置数和专家数各有不同含义。路由来自减层测试记录，复测用固定路由、合成激活与路由概率。不能据此声称覆盖 512K 上下文或 B32 生产分布。
+
+1. 输入 AllGather 将 8×3264 字节的本卡输入扩展为 64 行。每行 3072 字节 FP4 和 192 字节 Scale。
+2. 以专家 ID 组织 512 条路由。每组预留 256 行，真实 M 在本组路由中不超过 38，当前 Compact 协议要求 M≤64。有效行索引与前缀分别描述填充布局和紧凑布局。分配的行数不代表有效计算量。
+3. GMM1 在每卡计算 Gate 和 Up 各 256 列，逻辑 N=512、K=6144。pack 将每对 128 列组织在同一计算 Tile，权重 Scale 转换为需要的步长。
+4. Epilogue 通过物理槽位配对，读取路由权重并融合 SwiGLU、MXFP4 量化及紧凑写出。每个 Rank 写 65536 字节 FP4 加 4096 字节 Scale。中间 AllGather 拼成 557056 字节。
+5. GMM2 每卡负责 768 个输出列，K=2048。每卡需要完整的中间激活。G5 在 L1 装入时按来源 Rank 取数据，仍然独立整理 Scale。
+6. 恢复每个位置的 8 条输出，FP32 求和再转 BF16。AllToAll 回到原始 Token 所在 Rank，转置还原 8×6144。通信、合并和输出布局都应纳入完整 MoE 时间。
+
+### G5 Compact ABI
+
+| 区间，左闭右开，单位字节 | 含义 |
+|---|---|
+| GMM1 每组 [0,65536) | 最多 64 行有效 BF16 |
+| [131072,131328)、[133120,133128) | 路由权重、元数据 |
+| 首组 [163840,229376)、[229376,233472) | 所有有效路由的本卡 Q 与 Scale |
+| GMM2 a2 [0,557056) | 8 个 69632 字节通信分片 |
+| a2 [557056,558080) | 256 个 int32 前缀 |
+
+D2 的 K Tile 宽 512，取两个来源 Rank，每个 Rank 的两段 64 字节按批次送入 NZ。D4 使用四次分片搬运。保持 GEMM2 的 Scale 处理和权重布局不变。Prefix 以有效路由行为单位。清空整个 a2、将普通连续激活送入该形状或与 REF 混用 JIT 都会破坏协议。实验头文件仅替换隔离副本，通用包保留默认 GEMM 行为。
+
+## 3. 逐文件清单
+
+| 文件或目录 | 改动和检查方法 |
+|---|---|
+| csrc/apis/mega_moe.hpp | 原生 FP4 Host 入口、校验、工作区、编译拓扑查询 |
+| csrc/jit_kernels/mega_moe*.hpp | 通用和 C6 的发射块数、核数断言、缓存名一致性 |
+| deep_gemm/mega 与 deep_gemm/__init__.py | 导出 fp4_fp4_mega_moe、Native FP4 权重变换、对称缓冲 |
+| deep_gemm/include/deep_gemm 下 mega_moe_topology.hpp、layout、scheduler、comm | 核数、分域、任务与工作区一致性，逐项见 PR28.md |
+| 同目录 mega_moe.hpp、mega_moe_w4a4_c6.hpp、simd/mega_moe.hpp | Native 计算、搬运及量化参考路径 |
+| 实验目录 activation.py、weight_pair.py | FP4 量化、Scale 成对打包及类型检查 |
+| dualcol.py | 分片加载、路由规划、工作区复用、三次通信和输出恢复 |
+| epilogue.hpp | 融合 GMM1 输出处理，参考和优化共用 |
+| fp8_gemm.hpp、fp8_gemm_d4.hpp | 实验性 GMM2 装入路径，D4 仅留作对照 |
+| routes.json | 29 组 seq、hist256、original_ids，移除未使用的 variants，文件哈希与原始整包不同 |
+| bench8.py、run.sh、compare.py | 新增复测工具，依据原始初始化、权重加载与采样流程整理，未在 NPU 重跑 |
+
+## 4. 性能判定
+
+G4-F 对每条路由使用关键 Rank 的统计量，再等权汇总。单位 μs。PAIR 用准备好的输入连续执行两次 grouped GEMM，包含对应尾处理及接口成本，不代表硬件 MAC 时间。DC−PAIR 也包括数据整理、同步和流水变化，不能全部归为 HCCL。
+
+| 口径 | EP | PAIR | DC | EP−PAIR | DC−PAIR | PAIR 胜场 | EP/DC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Event](evidence/g4f_event.csv) |126.053|122.432|225.788|3.621|103.355|19/29|0.5583×|
+| [Wall](evidence/g4f_wall.csv) |155.494|148.915|253.435|6.579|104.520|22/29|0.6135×|
+
+Event 完整链平均落后 99.735 μs。若 PAIR 不变，追平需要减少约 96.5% 的额外开销。若目标为 1.1×，总预算仅 114.594 μs，已比 PAIR 少约 7.84 μs。即使所有非 PAIR 操作完全隐藏，仍需压缩计算路径。这个推断依赖 PAIR 不变的假设。独立测量不能证明融合后无法进一步压缩。
+
+G5 单卡模拟 TP8 Rank 0，只测 Compact 已收到至 GMM2 输出。四组汇总取各场景合并采样的 P50。正反轮次分别取 P50 再求平均不能精确还原合并分位数。
+
+| SEQ | 活跃专家 | REF | D4 | D2 | D2 相对 REF 降幅 |
+|---|---:|---:|---:|---:|---:|
+|16|80|56.303|57.009|50.434|10.42%|
+|19|93|58.222|56.375|50.573|13.14%|
+|9|101|58.169|55.973|49.620|14.70%|
+|5|135|70.055|71.040|62.037|11.45%|
+
+[60 项检查](evidence/g5_d1.log) 覆盖 REF、D4、D2 各四组的 Eager A/B、Graph A/B/A。REF Eager 建立参考值。两候选版本在有效输出上逐位一致，未观察到 Compact 或 Prefix 破坏。不能外推到未测形状。
+
+[分轮测量](evidence/g5_d2.log) 与 [汇总](evidence/g5_summary.log) 显示 D2 两轮共 8/8 胜出，局部链路降幅 12.393%，平均节省 7.521 μs。D4 合并后 2/4 胜出，平均节省 0.588 μs。D2 独立 GMM2 慢约 1.314 μs，独立 PREP 省约 4.322 μs。二者之差比 CHAIN 实测节省少约 4.513 μs。不同 Graph 边界造成的差额尚未归因，不能计作已证实的流水收益。
+
+## 5. 审计和复测
+
+从仓库根目录执行。离线审计只依赖 Python 标准库。运行八卡前应使用具备独占资源的健康节点，并按仓库构建流程从本分支编译 Native32。勿使用缺失 REF 提交的浅克隆。
+
+```bash
+python3 experiments/dualcol/audit.py
+git diff 87c0cfd 6834553 -- experiments/dualcol
+git apply --check experiments/dualcol/native28.patch
+# 以下参数为编译完成且含 _C*.so 与 include 的 deep_gemm 包目录，以及模型目录
+bash experiments/dualcol/run.sh "$DG_PACKAGE" "$MODEL"
+```
+
+脚本不清理其他进程。每次生成独立目录，REF_A、OPT_A、OPT_B、REF_B 使用独立进程和 JIT 缓存。每轮检查 29 组输入，按 A/B/A 改变数值，分别校验 Native 与 DC、PAIR 与 DC 中间结果。每个样本包含 10 次 replay，去掉前 6 轮后保留 30 轮。先按轮取八卡最大值，再取中位数。comparison.csv 包含两轮收益、EP 漂移和 PAIR。比较完整链路时同时报告原始增益和基准漂移。新的复测脚本不等价于原服务器脚本逐字节副本。
+
+28 核另建工作树，执行 git apply experiments/dualcol/native28.patch 后重新编译并清空该目标的独立 JIT 缓存。补丁联动私有拓扑和两份 JIT 文件。确认 Host 与设备 SMS 一致。bench8.py 固定 Native32，不能直接用来证明 28 核 TP8 可用。28 核兼容验证和新分支的真机重编译验收应分别记录。
