@@ -21,15 +21,49 @@ cp "$here"/../{routes.json,g6_combine.py,check_g6.py} .
 sha256sum *.py *.asc *.cpp routes.json "$simd" "$src/csrc/jit/jit.hpp" > source.sha256
 python3 check_g6.py
 python3 -m py_compile validate.py
-pyinc=$(python3 -c 'import sysconfig;print(sysconfig.get_path("include"))')
-torchinc=$(python3 -c 'import torch,pathlib;print(pathlib.Path(torch.__file__).parent/"include")')
-ext=$(python3 -c 'import sysconfig;print(sysconfig.get_config_var("EXT_SUFFIX"))')
+python3 - <<'PY' > host.paths
+import sysconfig, torch, torch_npu
+from pathlib import Path
+print(sysconfig.get_path("include"))
+print(Path(torch.__file__).resolve().parent)
+print(Path(torch_npu.__file__).resolve().parent)
+print(int(torch._C._GLIBCXX_USE_CXX11_ABI))
+print(sysconfig.get_config_var("EXT_SUFFIX"))
+PY
+mapfile -t paths < host.paths
+test "${#paths[@]}" = 5
+pyinc=${paths[0]}
+pt=${paths[1]}
+npu=${paths[2]}
+abi=${paths[3]}
+ext=${paths[4]}
+[[ $abi =~ ^[01]$ && $ext == *.so ]]
+echo "TORCH=$pt TORCH_NPU=$npu ABI=$abi"
+for file in "$npu/include/torch_npu/csrc/core/npu/NPUStream.h" \
+    "$npu/lib/libtorch_npu.so" "$pt/include/pybind11/pybind11.h" \
+    "$pt/lib/libc10.so" "$pt/lib/libtorch_cpu.so" "$pt/lib/libtorch.so" \
+    "$pt/lib/libtorch_python.so" "$pyinc/Python.h"; do
+    test -s "$file" || { echo "MISSING=$file"; exit 2; }
+done
+echo HOST_DEPS_PASS
 "${CXX:-g++}" -std=c++20 -O2 -fPIC -shared -fvisibility=hidden -pthread \
-    -DTORCH_EXTENSION_NAME=g6_native -I"$pyinc" -I"$torchinc" \
-    -I"$CANN_HOME/include" -I"$src/csrc" -I"$pkg/include" \
+    -DTORCH_EXTENSION_NAME=g6_native -D_GLIBCXX_USE_CXX11_ABI="$abi" \
+    -I"$pyinc" -I"$pt/include" -I"$pt/include/torch/csrc/api/include" \
+    -I"$CANN_HOME/include" -I"$npu/include" -I"$npu/include/third_party/acl/inc" \
+    -I"$src/csrc" -I"$pkg/include" \
     -I"$src/third-party/deep-jit/include" -I"$src/third-party/magic_enum/include" \
-    combine.cpp -L"$CANN_HOME/lib64" -lascendcl -ldl -o "g6_native$ext" 2>&1 | tee build.log
+    combine.cpp -L"$CANN_HOME/lib64" -L"$npu/lib" -L"$pt/lib" \
+    -Wl,-rpath,"$npu/lib:$pt/lib:$CANN_HOME/lib64" \
+    -ltorch_npu -ltorch_python -ltorch -ltorch_cpu -lc10 -lascendcl -ldl \
+    -o "g6_native$ext" 2>&1 | tee build.log
 echo HOST_BUILD_PASS
+python3 - <<'PY'
+import torch, torch_npu, g6_native
+from pathlib import Path
+assert Path(g6_native.__file__).resolve().parent == Path.cwd()
+assert callable(g6_native.prepare) and callable(g6_native._run)
+print("HOST_EXTENSION_IMPORT_PASS",g6_native.__file__)
+PY
 npu-smi info | tee devices.log
 grep -Eq "\\|[[:space:]]*$dev[[:space:]]*\\|[[:space:]]*Ascend950DT[[:space:]]*\\|[[:space:]]*OK[[:space:]]*\\|" devices.log
 grep -Eq "No running processes found in NPU $dev([^0-9]|$)" devices.log
