@@ -33,6 +33,20 @@ body="""
         return torch.cat(result,0)
 """
 
+def check_names(code,name):
+    import builtins,symtable
+    top=symtable.symtable(code,name,'exec')
+    known=set(dir(builtins)) | {'__file__','__name__'} | {
+        x.get_name() for x in top.get_symbols()
+        if x.is_assigned() or x.is_imported() or x.is_namespace()}
+    def visit(table):
+        for x in table.get_symbols():
+            if x.is_global() and x.is_referenced() and x.get_name() not in known:
+                raise NameError(f"{name}: {table.get_name()} missing {x.get_name()}")
+        for child in table.get_children():
+            visit(child)
+    visit(top)
+
 def generate(root):
     bench=(root/'tp8/bench8.py').read_text()
     dc=(root/'tp8/dualcol.py').read_text()
@@ -46,6 +60,9 @@ def generate(root):
     i=test.index('        d.w1,d.w2=m.pack')
     j=test.index('        ds.append(d)',i)
     init=bench[bench.index('    d.w1,d.w2=('):bench.index('    x=torch.empty(')]
+    assert init.count('pack(d.w')==2 and 'm.pack(' not in init
+    init=init.replace('pack(d.w','m.pack(d.w')
+    assert 'import local_dc as m' in test
     init=init.replace("check(len(counts)","assert (len(counts)").replace(", f'PLAN_{seq}')",")")
     assert 'check(' not in init and 'sum(counts)==512' in init
     test=test[:i]+textwrap.indent(init,'    ')+test[j:]
@@ -63,7 +80,9 @@ def generate(root):
     assert test.count("print('G7_DIGEST'")==1 and 'd.first(' not in test
     for name,code in [('local_dc.py',dc),('d3_test.py',test)]:
         compile(code,name,'exec')
+        check_names(code,name)
         Path(name).write_text(code)
+    print('D3_PACK_AND_NAMES_PASS')
     print('D3_GENERATION_PASS')
 
 def main(root,model,dev):
