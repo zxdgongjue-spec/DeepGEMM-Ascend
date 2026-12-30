@@ -111,5 +111,6 @@ def main():
     del buf,h
     fence()
     dist.destroy_process_group()
+    Path(f'rank{rank}.ok').write_text('PASS\n')
     print('C2_RANK_PASS',rank,flush=True)
 if __name__=='__main__': main()
