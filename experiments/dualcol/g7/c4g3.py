@@ -42,6 +42,13 @@ def analyze(runs):
         w.writeheader()
         w.writerows(results)
 
+def verify_runner(ref,opt):
+    anchor=b'mkdir N jit cache tmp'
+    extra=b'cp "$results"/dc_row_v1*.so .'
+    assert ref.count(anchor)==1 and extra not in ref, "unexpected REF runner"
+    expected=ref.replace(anchor,anchor+b'\n'+extra)
+    assert opt==expected, "unexpected G2 d1/run.sh delta"
+
 def main():
     ref,g2,b,c,model,dev=sys.argv[1:]
     assert len(dev)==1 and dev in '01234567'
@@ -53,8 +60,10 @@ def main():
     assert gold==digest(new)
     so,=g2.glob('dc_row_v1*.so')
     assert so.read_bytes()==(new/so.name).read_bytes()
-    for p in ('d1/local_perf.py','d1/generate.py','dualcol.py','scheduler.hpp','epilogue.hpp','routes.json','d1/run.sh'):
+    for p in ('d1/local_perf.py','d1/generate.py','dualcol.py','scheduler.hpp','epilogue.hpp','routes.json'):
         assert (ref/p).read_bytes()==(opt/p).read_bytes(),p
+    verify_runner((ref/'d1/run.sh').read_bytes(),(opt/'d1/run.sh').read_bytes())
+    print("G3_RUNNER_DELTA_PASS",flush=True)
     assert (opt/'fp8_gemm.hpp').read_text()=='#define DC_ROW_SFA_V1 1\n'+(ref/'fp8_gemm.hpp').read_text()
     env=dict(os.environ,D1_LOCAL_DEV=dev,D1_ALL='1',D3_PERF='1',D1_PREP_ONLY='0')
     runs=[]
