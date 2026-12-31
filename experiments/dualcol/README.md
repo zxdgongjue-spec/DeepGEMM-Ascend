@@ -122,7 +122,7 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash experiments/dualcol/run.sh "$DG_P
 
 ## G8 通信优化与验收记录（2026-12-31）
 
-**当前决策：保留 G7-D7D 的 HCCL 默认路径。B1 Direct 已通过 R2 全量正确性，等待反向复测。**
+**当前决策：保留 G7-D7D 的 HCCL 默认路径。B1 Direct 已通过双向复测，作为 B2 实验基线。**
 
 环境为 Ascend 950DT 八卡、CANN 9.3.0.P253、HCCL AIV、HCCL_BUFFSIZE=400。测试放行了 3、5 卡的 Warning。下列时间单位均为 μs。结果目录均位于 PR28 工作区的 results 下。
 
@@ -192,3 +192,18 @@ d2b0c88，DC4-G8-B1-R2.05F7q3oN。HCCL、Direct 各 29 条 EXACT，232 个 epoch
 两项均 29/29 胜原 TP8。差距缩小量是两组 TP8−EP8 的差值，无法完全消除环境影响。Event 仍落后 8.786，达到 1.10× 还需节省 19.984。保留 Input Direct 候选，暂不切换默认实现。
 
 [R3](g8/b1_r3.py) 复用 R2 脚本，只倒转为 Direct 后 HCCL，再恢复报告列顺序。核对相同路径源码，输出 paired.csv。AB、BA 均正且两轮平均差距缩小才支持继续集成。两轮间隔可能带来环境变化，不能等同于连续 ABBA。设备结果待补。
+
+### B1-R3 反向验收与 B2 Mid Direct
+
+400b06c，DC4-G8-B1-R3.bCnyxYOa。两组 EXACT、每卡每路由 409 轮、跨批源码一致性均通过。以下为 R2 AB 和 R3 BA 两批结果（μs）。
+
+| 指标 | AB 节省 | BA 节省 | 平均节省 | 相对 EP 差距缩小 | 仍落后 EP | 两向都胜 HCCL |
+|---|---:|---:|---:|---:|---:|---:|
+| Event | 11.104 | 11.083 | 11.094 | 8.966 | 8.696 | 29/29 |
+| Wall | 10.240 | 7.813 | 9.027 | 9.069 | 8.351 | 29/29 |
+
+Event 两方向接近，Wall 波动较大。按路由取两批差值均值后两指标各胜 EP8 4/29。保留 B1 为实验对照，尚未达到整体超越目标。
+
+[B2](g8/b2_mid.py) 从 R3 DIRECT/run 读取冻结实现。B1 的输入走 Direct，中间走 HCCL。B2 仅在 opt2 把中间汇聚改成相同 input.asc 的 mode 1。每卡 69632 字节，8 卡共 557056 字节。第二张指针表指向原 g5_mid_recv，接收复制后 ACK。相同计数器按次递增，奇数 Input 用槽 0，偶数 Mid 用槽 1。同槽隔两次调用复用。保留 GMM、Direct SF、输出 A2A 和 EP8。仍为串行分阶段，尚未实现计算重叠。
+
+按 B1、B2 顺序运行，分别要求八卡 29 路由 EXACT、409 和 818 轮。报告 SAVE 和 GAP_DROP，正值代表改善，GAP 为 B2 减同组 EP8。设备待测，收益需反向验证。
