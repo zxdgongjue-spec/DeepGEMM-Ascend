@@ -161,3 +161,9 @@ DC4-G8-B1.nThUZbgV 中 HCCL 通过 29 条路由。Event 下 EP8 125.379，TP8 14
 [诊断脚本](g8/b1_r0.py) 仅针对 DC4-G8-B1.nThUZbgV，运行方式为 python3 -I b1_r0.py "$B1"。不修改原目录，不初始化 NPU。先查完整 controller.log，再对照实际生成的 d5_rank.py、b1_input.py、每卡 JIT 缓存和 epoch 文件，最后核对 2026-12-31 09:38:09 附近的内核日志。按主机时间和 PID 命名空间复核。当前 cgroup 计数为累计值，不能单独归因。缓存命中不证明执行成功。
 
 验收标记 G8_B1_R0_COLLECTION_PASS 仅表示采集流程结束。无内核日志权限或无匹配时保留原因未定。下一轮只在证据支持后调整资源配置，否则在扩展加载、prepare、SymmBuffer、图捕获及首次回放前后加逐 Rank 标记。当前只有模拟缺失日志工具的本地自测通过，现场结果待补。
+
+### B1-R0 现场结果与 B1-R1 诊断
+
+DC4-G8-B1-R0.ocydxi5J 采集成功。215978 至 215985 全部 SIGKILL，首条 Direct EXACT 未完成。八份 Direct 缓存均有 kernel.o 和 .committed。采集时 memory.failcnt 和 oom_kill 均为 0，dmesg 无匹配，journal 无文件。不能确定信号来源或证明已执行设备核。
+
+[R1](g8/b1_r1.py) 从失败目录隔离复制 DIRECT/run，重建缓存，保留输入核、DualCol 及 Combine，跳过其余路由和性能循环。每卡 stage 日志记录扩展、JIT、对称缓冲区、预热、捕获、回放及释放。通过条件为八进程正常退出、SEQ 3 原有精度检查通过、64 个 lane 计数一致且八卡同轮、全部 RELEASE_DONE。单路通过后仍需全量复测。已用模拟源文件验证生成和语法，真机待测。
