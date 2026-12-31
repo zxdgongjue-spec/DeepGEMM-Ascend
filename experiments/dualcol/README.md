@@ -167,3 +167,9 @@ DC4-G8-B1.nThUZbgV 中 HCCL 通过 29 条路由。Event 下 EP8 125.379，TP8 14
 DC4-G8-B1-R0.ocydxi5J 采集成功。215978 至 215985 全部 SIGKILL，首条 Direct EXACT 未完成。八份 Direct 缓存均有 kernel.o 和 .committed。采集时 memory.failcnt 和 oom_kill 均为 0，dmesg 无匹配，journal 无文件。不能确定信号来源或证明已执行设备核。
 
 [R1](g8/b1_r1.py) 从失败目录隔离复制 DIRECT/run，重建缓存，保留输入核、DualCol 及 Combine，跳过其余路由和性能循环。每卡 stage 日志记录扩展、JIT、对称缓冲区、预热、捕获、回放及释放。通过条件为八进程正常退出、SEQ 3 原有精度检查通过、64 个 lane 计数一致且八卡同轮、全部 RELEASE_DONE。单路通过后仍需全量复测。已用模拟源文件验证生成和语法，真机待测。
+
+### B1-R1W2 资源等待
+
+DC4-G8-B1-R1W.4Y02ydLD 在第一次八卡就绪后，第二次检查发现卡 5 新增 8F19A03F，未启动 TP8。卡 1、3 当时均报 81AF8009。此前的 SIGKILL 尚未复现或定位。
+
+[wait_b1w2.py](g8/wait_b1w2.py) 沿用 R1W 的临时放行集合，未知 Warning 记录详情并清零连续就绪次数，Critical 等异常状态停止。最多 360 次，仅连续两次八卡满足原内存和进程条件后启动。模拟验证已知码、未知码、Critical 分支通过。现场仍按 R1 的 SEQ 3、八卡 epoch 和释放标记验收。告警放行不代表设备健康结论。
