@@ -173,3 +173,9 @@ DC4-G8-B1-R0.ocydxi5J 采集成功。215978 至 215985 全部 SIGKILL，首条 D
 DC4-G8-B1-R1W.4Y02ydLD 在第一次八卡就绪后，第二次检查发现卡 5 新增 8F19A03F，未启动 TP8。卡 1、3 当时均报 81AF8009。此前的 SIGKILL 尚未复现或定位。
 
 [wait_b1w2.py](g8/wait_b1w2.py) 沿用 R1W 的临时放行集合，未知 Warning 记录详情并清零连续就绪次数，Critical 等异常状态停止。最多 360 次，仅连续两次八卡满足原内存和进程条件后启动。模拟验证已知码、未知码、Critical 分支通过。现场仍按 R1 的 SEQ 3、八卡 epoch 和释放标记验收。告警放行不代表设备健康结论。
+
+### B1-R1W2 现场结果与 B1-R2 全量复测
+
+DC4-G8-B1-R1W2.7zzHDoUZ 退出 0。SEQ 3 八卡均 EXACT_DONE、EPOCH 9、RELEASE_DONE。6 次预热加 3 次正确性回放与计数一致。本轮未复现 SIGKILL，无法归因，也未计时。
+
+[R2](g8/b1_r2.py) 复用 B1 生成器、D5 计时和 W2 资源检查。按 HCCL、Direct 顺序各跑 29 条路由，恢复 40 轮各 10 次回放。每卡每条 Direct 路由应达到 409，检查 232 条记录。核对计算核、EP 漂移、Event 与 Wall 差值。结果待测，原 HCCL 默认路径不变。
