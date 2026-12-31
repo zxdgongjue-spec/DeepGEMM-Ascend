@@ -119,3 +119,39 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash experiments/dualcol/run.sh "$DG_P
 ```
 
 默认 run.sh 仍比较 G4 与 G5。传入 g6 后各组都使用 G5-D2，REF_A 和 REF_B 使用双 Gather，OPT_A 和 OPT_B 使用单 Gather，详见每组 variant.log。先检查单卡合成 BF16 的有效行和求和输出逐位一致、NaN 填充区无泄漏、Graph A/B/A，再检查八卡真实权重完整输出。比较 comparison.csv 的 save_a、save_b、ep_drift 和 Wall。两个方向均胜且超过漂移和复测波动后再评估默认启用。
+
+## G8 通信优化与验收记录（2026-12-31）
+
+**当前决策：保留 G7-D7D 的 HCCL 默认路径。B1 Direct 尚未通过集成验收。**
+
+环境为 Ascend 950DT 八卡、CANN 9.3.0.P253、HCCL AIV、HCCL_BUFFSIZE=400。测试放行了 3、5 卡的 Warning。下列时间单位均为 μs。结果目录均位于 PR28 工作区的 results 下。
+
+### A4-D1 / D2 独立通信
+
+[D1](g8/a4d1.py) 以 64 个 AIV 分别处理 8 个目标 Rank 的 8 个分片。16 次单操作图 replay 下，三项 Event 中位数之和从 65.694 降到 50.453。单次 replay 下从 149.914 升到 151.264。ACK 只确认看到 READY。
+
+[D2](g8/a4d2.py) 固定每样本 32 次通信，图深度为 1、4、16、32，分别 replay 32、8、2、1 次。每次取八卡最大值，再取 20 个有效样本的中位数。深度 32 的 Event 结果如下。
+
+| 路径 | HCCL | Direct | 节省 | 配对胜次 |
+|---|---:|---:|---:|---:|
+| Input AG | 13.868 | 7.718 | 6.150 | 20/20 |
+| Mid AG | 15.447 | 8.468 | 6.980 | 18/20 |
+| Output A2A | 8.355 | 6.962 | 1.393 | 19/20 |
+
+Direct 三项合计由深度 1 的 49.566 降至深度 16 的 23.560 和深度 32 的 23.148。图深度影响明显。深度 32 节省 14.523 是独立测试之和，不能直接从 MoE 延迟中扣除。结果目录为 DC4-G8-A4-D1.pNF8p9qJ 和 DC4-G8-A4-D2.UsbUDMIR。
+
+### A4-D3 消费后确认
+
+[D3](g8/a4d3.py)（9da8ff8）使用两个槽。写第 N 轮前等待同槽第 N−2 轮 ACK，远端写完发布 READY，接收端完成本地快照 DMA 后发布 ACK。每轮更换输入，连续 replay 32 次。DC4-G8-A4-D3.yDXOtHfF 通过 8 × 3 × 32 = 768 次历史校验，共 221,249,536 字节。49,152 次 READY 和等量 ACK 是按协议推算的数量。该试验未引入真实 GMM 消费者。
+
+### B1 输入通信集成（未通过）
+
+[B1](g8/b1_input_tp8.py)（15be682）依次运行 HCCL 和 Direct。仅替换 opt2 输入 AllGather。每卡发送 26,112 字节，接收 208,896 字节。独立扩展加载通信核，从对称槽复制到原 input_recv 后 ACK，Dispatch 继续读取本地副本。复制成本纳入计时。保留 GMM、Mid AG、Combine 和输出 A2A。
+
+DC4-G8-B1.nThUZbgV 中 HCCL 通过 29 条路由。Event 下 EP8 125.379，TP8 142.921，落后 17.542。Wall 下 EP8 155.576，TP8 172.985，落后 17.409。TP8 两项均为 0/29 胜。Direct 在首条路由 SEQ 3 的八个 PLAN_READY 后报告 local_rank 0 进程 215978 退出 −9（SIGKILL），无首条 EXACT，无 Direct 性能结果。需核对 09:38:09 附近的主机、容器内存和调度日志，不能从退出码确定 OOM 或设备故障。
+
+复测要求两组均通过 29 条路由、八卡 epoch 一致、计算核一致。报告两组 EP 漂移、Direct 相对 HCCL 的 Event/Wall 节省及相对 EP8 差距。收益接近漂移时执行 ABBA。未通过前不切换默认路径。
+
+### 后续记录约定
+
+每次代码变更同步记录动机、基线、文件与数据流变化、正确性约束、复现入口和验收条件。设备结果回传后追加版本、目录、测试环境、计时口径、失败记录、性能差值与保留或回退决定。待验证项与实测结果分开记录。
